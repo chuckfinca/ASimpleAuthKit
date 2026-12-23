@@ -1,7 +1,6 @@
 import Foundation
 import FirebaseAuth
 
-// Simple User struct representing the authenticated user
 public struct AuthUser: Equatable, Sendable {
     public let uid: String
     public let email: String?
@@ -17,7 +16,6 @@ public struct AuthUser: Equatable, Sendable {
         self.providerID = firebaseUser.providerData.first?.providerID
     }
 
-    // Internal initializer for Testing
     internal init(uid: String, email: String?, displayName: String?, isAnonymous: Bool, providerID: String?) {
         self.uid = uid
         self.email = email
@@ -37,7 +35,7 @@ public struct AuthUser: Equatable, Sendable {
     }
 
     public static func == (lhs: AuthUser, rhs: AuthUser) -> Bool {
-        return lhs.uid == rhs.uid // Compare only UID for equality
+        return lhs.uid == rhs.uid
     }
 }
 
@@ -50,23 +48,6 @@ public enum AuthState: Equatable, Sendable {
     case requiresAccountLinking(email: String, attemptedProviderId: String?)
     case emailInUseSuggestSignIn(email: String)
     case requiresMergeConflictResolution
-
-    public static func == (lhs: AuthState, rhs: AuthState) -> Bool {
-        switch (lhs, rhs) {
-        case (.unknown, .unknown): return true
-        case (.signedOut, .signedOut): return true
-        case (.authenticating(let lMsg), .authenticating(let rMsg)): return lMsg == rMsg
-        case (.requiresBiometrics, .requiresBiometrics): return true
-        case (.signedIn(let lUser), .signedIn(let rUser)): return lUser.uid == rUser.uid
-        case (.requiresAccountLinking(let lEmail, let lProvider), .requiresAccountLinking(let rEmail, let rProvider)):
-            return lEmail == rEmail && lProvider == rProvider
-        case (.requiresMergeConflictResolution, .requiresMergeConflictResolution):
-            return true
-        case (.emailInUseSuggestSignIn(let lEmail), .emailInUseSuggestSignIn(let rEmail)):
-            return lEmail == rEmail
-        default: return false
-        }
-    }
 
     public var isAuthenticating: Bool {
         if case .authenticating = self { return true }

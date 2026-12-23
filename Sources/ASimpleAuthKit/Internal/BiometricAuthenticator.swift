@@ -4,14 +4,16 @@ import LocalAuthentication
 internal class BiometricAuthenticator: BiometricAuthenticatorProtocol {
 
     var isBiometricsAvailable: Bool {
-        return LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
     }
 
     var biometryTypeString: String {
         let context = LAContext()
+        // biometryType is .none until a policy has been evaluated.
         _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
 
-        switch context.biometryType { case .faceID: return "Face ID"
+        switch context.biometryType {
+        case .faceID: return "Face ID"
         case .touchID: return "Touch ID"
         default: return "Biometrics"
         }
@@ -19,22 +21,14 @@ internal class BiometricAuthenticator: BiometricAuthenticatorProtocol {
 
     func authenticate(reason: String, completion: @escaping (Result<Void, AuthError>) -> Void) {
         let context = LAContext()
-        var policyError: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &policyError) else {
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else {
             completion(.failure(.biometricsNotAvailable))
-            print("Biometric policy check failed: \(policyError?.localizedDescription ?? "Unknown")")
             return
         }
 
-        context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { success, evaluateError in
+        context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { success, error in
             DispatchQueue.main.async {
-                if success {
-                    completion(.success(()))
-                }
-                else {
-                    completion(.failure(AuthError.makeBiometricsFailedError(evaluateError)))
-                    print("Biometric eval failed: \(evaluateError?.localizedDescription ?? "Unknown")")
-                }
+                completion(success ? .success(()) : .failure(AuthError.makeBiometricsFailedError(error)))
             }
         }
     }

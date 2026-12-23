@@ -1,10 +1,3 @@
-//
-//  LiveFirebaseAuthClient.swift
-//  ASimpleAuthKit
-//
-//  Created by Charles Feinn on 6/8/25.
-//
-
 import Foundation
 import FirebaseAuth
 import FirebaseCore
@@ -13,19 +6,11 @@ import FirebaseCore
 internal class LiveFirebaseAuthClient: FirebaseAuthClientProtocol {
 
     internal let auth: Auth
-    
+
     init(app: FirebaseApp? = nil) {
-        if let app = app {
-            // If an app is provided, get the Auth instance for THAT app
-            self.auth = Auth.auth(app: app)
-            print("LiveFirebaseAuthClient: Initialized with custom FirebaseApp.")
-        } else {
-            // Otherwise, fall back to the default global singleton
-            self.auth = Auth.auth()
-            print("LiveFirebaseAuthClient: Initialized with default FirebaseApp.")
-        }
+        auth = app.map(Auth.auth(app:)) ?? Auth.auth()
     }
-    
+
     var currentUser: FirebaseAuth.User? {
         self.auth.currentUser
     }

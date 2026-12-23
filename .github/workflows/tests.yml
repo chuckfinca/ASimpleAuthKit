@@ -1,0 +1,19 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test on the iOS simulator
+        run: |
+          xcodebuild test -scheme ASimpleAuthKit \
+            -destination 'platform=iOS Simulator,name=iPhone 17'

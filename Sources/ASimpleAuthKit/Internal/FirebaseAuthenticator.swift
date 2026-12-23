@@ -1,347 +1,258 @@
-import Foundation
+import AuthenticationServices
 import FirebaseAuth
 import FirebaseCore
-import AuthenticationServices
 import GoogleSignIn
-import GoogleSignInSwift
+import os
 import UIKit
 
 @MainActor
-internal class FirebaseAuthenticator: NSObject, FirebaseAuthenticatorProtocol, ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding {
+internal class FirebaseAuthenticator: NSObject, FirebaseAuthenticatorProtocol {
 
     private let config: AuthConfig
-    private let secureStorage: SecureStorageProtocol
     private let firebaseAuthClient: FirebaseAuthClientProtocol
     private let app: FirebaseApp?
 
-    // For Apple Sign In
-    private var currentAppleSignInContinuation: CheckedContinuation<AuthUser, Error>?
-    private var currentRawNonceForAppleSignIn: String?
+    private var appleSignInContinuation: CheckedContinuation<AuthUser, Error>?
+    private var appleSignInNonce: String?
+    weak var appleSignInWindow: UIWindow?
 
-    // For Google Sign In
-    private var currentGoogleSignInContinuation: CheckedContinuation<AuthUser, Error>?
-
-    // Stores the credential the user just attempted if Firebase returns "accountExistsWithDifferentCredential"
+    /// What the person just tried to sign in with, when their email already belongs to an account with another provider.
     private(set) var pendingCredentialForLinking: AuthCredential?
 
-    internal init(config: AuthConfig, secureStorage: SecureStorageProtocol, firebaseAuthClient: FirebaseAuthClientProtocol, app: FirebaseApp? = nil) {
+    internal init(config: AuthConfig, firebaseAuthClient: FirebaseAuthClientProtocol, app: FirebaseApp? = nil) {
         self.config = config
-        self.secureStorage = secureStorage
         self.firebaseAuthClient = firebaseAuthClient
-        self.app = app ?? FirebaseApp.app()
+        self.app = app
         super.init()
-        print("FirebaseAuthenticator: Initialized.")
     }
 
     func clearTemporaryCredentials() {
         pendingCredentialForLinking = nil
-        currentRawNonceForAppleSignIn = nil
-        print("FirebaseAuthenticator: Cleared temporary credentials and nonce.")
+        appleSignInNonce = nil
     }
 
-    // MARK: - Email/Password Authentication
+    // MARK: - Email and password
 
     func signInWithEmail(email: String, password: String) async throws -> AuthUser {
-        print("FirebaseAuthenticator: Attempting Email/Password sign-in for \(email)")
         do {
-            let authDataResult = try await self.firebaseAuthClient.signIn(withEmail: email, password: password)
-            let user = AuthUser(firebaseUser: authDataResult.user)
-            await handleSuccessfulAuth(for: user, fromProvider: "Email/Password")
-            return user
+            return signedIn(try await firebaseAuthClient.signIn(withEmail: email, password: password).user)
         } catch {
-            print("FirebaseAuthenticator: Email/Password sign-in failed: \(error.localizedDescription)")
-            throw processFirebaseError(error, emailForContext: email)
+            throw processFirebaseError(error, during: "Email sign-in", emailForContext: email)
         }
     }
 
     func createAccountWithEmail(email: String, password: String, displayName: String?) async throws -> AuthUser {
-        print("FirebaseAuthenticator: Attempting Email/Password account creation for \(email)")
+        let firebaseUser: FirebaseAuth.User
         do {
-            let authDataResult = try await self.firebaseAuthClient.createUser(withEmail: email, password: password)
-            if let displayName = displayName, !displayName.isEmpty {
-                let changeRequest = authDataResult.user.createProfileChangeRequest()
-                changeRequest.displayName = displayName
-                try await changeRequest.commitChanges()
-                if let updatedFirebaseUser = self.firebaseAuthClient.currentUser {
-                    let user = AuthUser(firebaseUser: updatedFirebaseUser)
-                    await handleSuccessfulAuth(for: user, fromProvider: "Email/Password (Create)")
-                    return user
-                }
-            }
-            let user = AuthUser(firebaseUser: authDataResult.user)
-            await handleSuccessfulAuth(for: user, fromProvider: "Email/Password (Create)")
-            return user
+            firebaseUser = try await firebaseAuthClient.createUser(withEmail: email, password: password).user
         } catch {
-            print("FirebaseAuthenticator: Email/Password account creation failed: \(error.localizedDescription)")
-            throw processFirebaseError(error, emailForContext: email)
+            throw processFirebaseError(error, during: "Account creation", emailForContext: email)
+        }
+
+        if let displayName, !displayName.isEmpty {
+            await setDisplayName(displayName, of: firebaseUser)
+        }
+        return signedIn(firebaseAuthClient.currentUser ?? firebaseUser)
+    }
+
+    // The account exists by now, so a failure here must not look like a failed sign-up: trying again would only find
+    // the email already in use.
+    private func setDisplayName(_ displayName: String, of user: FirebaseAuth.User) async {
+        let changeRequest = user.createProfileChangeRequest()
+        changeRequest.displayName = displayName
+        do {
+            try await changeRequest.commitChanges()
+        } catch {
+            Logger.auth.failure("Setting the new account's display name", error)
         }
     }
 
     func sendEmailVerification(to firebaseUser: FirebaseAuth.User) async throws {
-        guard !firebaseUser.isEmailVerified else {
-            print("FirebaseAuthenticator: Email for user \(firebaseUser.uid) is already verified.")
-            return
-        }
-
-        print("FirebaseAuthenticator: Attempting to send email verification to user \(firebaseUser.uid) (\(firebaseUser.email ?? "N/A")).")
+        guard !firebaseUser.isEmailVerified else { return }
         do {
-            try await self.firebaseAuthClient.sendEmailVerification(for: firebaseUser)
-            print("FirebaseAuthenticator: Email verification sent successfully.")
+            try await firebaseAuthClient.sendEmailVerification(for: firebaseUser)
         } catch {
-            print("FirebaseAuthenticator: Sending email verification failed: \(error.localizedDescription)")
+            Logger.auth.failure("Sending the verification email", error)
             throw AuthError.makeFirebaseAuthError(error)
         }
     }
 
     func sendPasswordResetEmail(to email: String) async throws {
-        print("FirebaseAuthenticator: Sending password reset email to \(email)")
         do {
-            try await self.firebaseAuthClient.sendPasswordReset(withEmail: email)
-            print("FirebaseAuthenticator: Password reset email sent successfully.")
+            try await firebaseAuthClient.sendPasswordReset(withEmail: email)
         } catch {
-            print("FirebaseAuthenticator: Sending password reset email failed: \(error.localizedDescription)")
-            throw processFirebaseError(error)
+            throw processFirebaseError(error, during: "Sending the password reset email", emailForContext: email)
         }
     }
 
-    // MARK: - Google Sign-In
+    // MARK: - Google
 
     func signInWithGoogle(presentingViewController: UIViewController) async throws -> AuthUser {
-        print("FirebaseAuthenticator: Attempting Google sign-in.")
-
-        let appToUse = self.app ?? FirebaseApp.app()
-
-        guard let clientID = appToUse?.options.clientID else {
-            print("FirebaseAuthenticator: Google Sign-In error - Firebase Client ID not found.")
+        guard let clientID = (app ?? FirebaseApp.app())?.options.clientID else {
             throw AuthError.configurationError("Google Sign-In: Firebase Client ID missing.")
         }
-
-        let currentConfig = GIDSignIn.sharedInstance.configuration
-        if currentConfig == nil || currentConfig?.clientID != clientID {
-            print("FirebaseAuthenticator: Configuring Google Sign-In with client ID from Firebase.")
+        if GIDSignIn.sharedInstance.configuration?.clientID != clientID {
             GIDSignIn.sharedInstance.configuration = GIDConfiguration(clientID: clientID)
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            self.currentGoogleSignInContinuation = continuation
-            GIDSignIn.sharedInstance.signIn(withPresenting: presentingViewController, hint: nil, additionalScopes: nil) { [weak self] result, error in
-                guard let self = self else {
-                    continuation.resume(throwing: AuthError.unknown)
-                    return
-                }
-                self.currentGoogleSignInContinuation = nil
+        let googleUser: GIDGoogleUser
+        do {
+            googleUser = try await GIDSignIn.sharedInstance.signIn(withPresenting: presentingViewController).user
+        } catch {
+            throw processProviderError(error, provider: "Google")
+        }
+        guard let idToken = googleUser.idToken?.tokenString else {
+            throw AuthError.providerSpecificError(provider: "Google", underlyingError: nil)
+        }
 
-                if let error = error {
-                    print("FirebaseAuthenticator: GoogleSignIn SDK error: \(error.localizedDescription)")
-                    continuation.resume(throwing: AuthError.makeProviderSpecificError(provider: "Google", error: error))
-                    return
-                }
-                guard let user = result?.user, let idToken = user.idToken?.tokenString else {
-                    print("FirebaseAuthenticator: GoogleSignIn - ID token or user missing.")
-                    continuation.resume(throwing: AuthError.providerSpecificError(provider: "Google", underlyingError: nil))
-                    return
-                }
-
-                let credential = GoogleAuthProvider.credential(withIDToken: idToken,
-                                                               accessToken: user.accessToken.tokenString)
-
-                Task { @MainActor in
-                    do {
-                        let authDataResult = try await self.firebaseAuthClient.signIn(with: credential)
-                        let authUser = AuthUser(firebaseUser: authDataResult.user)
-                        await self.handleSuccessfulAuth(for: authUser, fromProvider: "Google")
-                        continuation.resume(returning: authUser)
-                    } catch {
-                        print("FirebaseAuthenticator: Firebase sign-in with Google credential failed: \(error.localizedDescription)")
-                        continuation.resume(throwing: self.processFirebaseError(error, attemptedCredential: credential, emailForContext: user.profile?.email))
-                    }
-                }
-            }
+        let credential = GoogleAuthProvider.credential(
+            withIDToken: idToken, accessToken: googleUser.accessToken.tokenString)
+        do {
+            return signedIn(try await firebaseAuthClient.signIn(with: credential).user)
+        } catch {
+            throw processFirebaseError(
+                error, during: "Google sign-in", attemptedCredential: credential,
+                emailForContext: googleUser.profile?.email)
         }
     }
 
-    // MARK: - Sign in with Apple
+    // MARK: - Apple
 
     func signInWithApple(presentingViewController: UIViewController, rawNonce: String) async throws -> AuthUser {
-        print("FirebaseAuthenticator: Attempting Sign in with Apple.")
-        self.currentRawNonceForAppleSignIn = rawNonce
-        let hashedNonce = AuthUtilities.sha256(rawNonce)
+        appleSignInNonce = rawNonce
+        appleSignInWindow = presentingViewController.viewIfLoaded?.window
 
-        let appleIDProvider = ASAuthorizationAppleIDProvider()
-        let request = appleIDProvider.createRequest()
+        let request = ASAuthorizationAppleIDProvider().createRequest()
         request.requestedScopes = [.fullName, .email]
-        request.nonce = hashedNonce
+        request.nonce = AuthUtilities.sha256(rawNonce)
 
         let authorizationController = ASAuthorizationController(authorizationRequests: [request])
         authorizationController.delegate = self
         authorizationController.presentationContextProvider = self
 
         return try await withCheckedThrowingContinuation { continuation in
-            self.currentAppleSignInContinuation = continuation
+            appleSignInContinuation = continuation
             authorizationController.performRequests()
         }
     }
 
-    // MARK: - ASAuthorizationControllerDelegate methods
+    private func finishAppleSignIn(with authorization: ASAuthorization) async throws -> AuthUser {
+        guard let nonce = appleSignInNonce else {
+            throw AuthError.configurationError("Apple Sign-In: Nonce missing.")
+        }
+        appleSignInNonce = nil
 
-    nonisolated public func authorizationController(controller: ASAuthorizationController, didCompleteWithAuthorization authorization: ASAuthorization) {
+        guard let appleID = authorization.credential as? ASAuthorizationAppleIDCredential,
+              let idToken = appleID.identityToken.flatMap({ String(data: $0, encoding: .utf8) }) else {
+            throw AuthError.providerSpecificError(provider: "Apple", underlyingError: nil)
+        }
 
-        Task { @MainActor [weak self] in
-            guard let self = self else { return }
-            guard let continuation = self.currentAppleSignInContinuation else {
-                print("FirebaseAuthenticator: Apple Sign-In - No continuation found.")
-                return
-            }
-            self.currentAppleSignInContinuation = nil
-
-            guard let appleIDCredential = authorization.credential as? ASAuthorizationAppleIDCredential else {
-                print("FirebaseAuthenticator: Apple Sign-In - Invalid Apple ID credential.")
-                continuation.resume(throwing: AuthError.providerSpecificError(provider: "Apple", underlyingError: nil))
-                return
-            }
-
-            guard let rawNonce = self.currentRawNonceForAppleSignIn else {
-                print("FirebaseAuthenticator: Apple Sign-In - Raw nonce missing.")
-                continuation.resume(throwing: AuthError.configurationError("Apple Sign-In: Nonce missing."))
-                return
-            }
-            self.currentRawNonceForAppleSignIn = nil
-
-            guard let appleIDToken = appleIDCredential.identityToken else {
-                print("FirebaseAuthenticator: Apple Sign-In - ID token missing.")
-                continuation.resume(throwing: AuthError.providerSpecificError(provider: "Apple", underlyingError: nil))
-                return
-            }
-            guard let idTokenString = String(data: appleIDToken, encoding: .utf8) else {
-                print("FirebaseAuthenticator: Apple Sign-In - Could not convert ID token to string.")
-                continuation.resume(throwing: AuthError.providerSpecificError(provider: "Apple", underlyingError: nil))
-                return
-            }
-
-            let firebaseCredential = OAuthProvider.appleCredential(
-                withIDToken: idTokenString,
-                rawNonce: rawNonce,
-                fullName: appleIDCredential.fullName
-            )
-
-            let appleUserID = appleIDCredential.user
-
-            do {
-                let authDataResult = try await self.firebaseAuthClient.signIn(with: firebaseCredential)
-                let user = AuthUser(firebaseUser: authDataResult.user)
-
-                self.config.appleUserPersister?(appleUserID, user.uid)
-
-                await self.handleSuccessfulAuth(for: user, fromProvider: "Apple")
-                continuation.resume(returning: user)
-            } catch {
-                print("FirebaseAuthenticator: Firebase sign-in with Apple credential failed: \(error.localizedDescription)")
-                continuation.resume(throwing: self.processFirebaseError(error, attemptedCredential: firebaseCredential, emailForContext: appleIDCredential.email))
-            }
+        let credential = OAuthProvider.appleCredential(
+            withIDToken: idToken, rawNonce: nonce, fullName: appleID.fullName)
+        do {
+            let user = signedIn(try await firebaseAuthClient.signIn(with: credential).user)
+            config.appleUserPersister?(appleID.user, user.uid)
+            return user
+        } catch {
+            throw processFirebaseError(
+                error, during: "Apple sign-in", attemptedCredential: credential, emailForContext: appleID.email)
         }
     }
 
-    nonisolated public func authorizationController(controller: ASAuthorizationController, didCompleteWithError error: Error) {
-        Task { @MainActor [weak self] in
-            guard let self = self else { return }
-            guard let continuation = self.currentAppleSignInContinuation else {
-                print("FirebaseAuthenticator: Apple Sign-In (Error) - No continuation found.")
-                return
-            }
-            self.currentAppleSignInContinuation = nil
-            self.currentRawNonceForAppleSignIn = nil
-
-            print("FirebaseAuthenticator: Apple Sign-In failed: \(error.localizedDescription)")
-            continuation.resume(throwing: AuthError.makeProviderSpecificError(provider: "Apple", error: error))
-        }
-    }
-
-    public func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
-        guard let keyWindow = UIApplication.shared.connectedScenes
-            .filter({ $0.activationState == .foregroundActive })
-            .map({ $0 as? UIWindowScene })
-            .compactMap({ $0 })
-            .first?.windows
-            .filter({ $0.isKeyWindow }).first else {
-            fatalError("ASimpleAuthKit: Could not find key window for Apple Sign In presentation.")
-        }
-        return keyWindow
-    }
-
-    // MARK: - Account Linking
+    // MARK: - Linking
 
     func linkCredential(_ credentialToLink: AuthCredential, to user: FirebaseAuth.User) async throws -> AuthUser {
-        print("FirebaseAuthenticator: Attempting to link new credential to user \(user.uid)")
         do {
-            let authDataResult = try await self.firebaseAuthClient.link(user: user, with: credentialToLink)
-            let updatedUser = AuthUser(firebaseUser: authDataResult.user)
-            await handleSuccessfulAuth(for: updatedUser, fromProvider: "Link (\(credentialToLink.provider))")
-            return updatedUser
+            return signedIn(try await firebaseAuthClient.link(user: user, with: credentialToLink).user)
         } catch {
-            print("FirebaseAuthenticator: Linking credential failed: \(error.localizedDescription)")
-            throw processFirebaseError(error)
+            throw processFirebaseError(error, during: "Account linking")
         }
     }
 
-    // MARK: - Common Helpers
+    // MARK: - Helpers
 
-    private func handleSuccessfulAuth(for user: AuthUser, fromProvider: String) async {
-        print("FirebaseAuthenticator: Successfully authenticated user \(user.uid) via \(fromProvider).")
-        self.pendingCredentialForLinking = nil
+    private func signedIn(_ firebaseUser: FirebaseAuth.User) -> AuthUser {
+        pendingCredentialForLinking = nil
+        return AuthUser(firebaseUser: firebaseUser)
     }
 
-    private func processFirebaseError(_ error: Error, attemptedCredential: AuthCredential? = nil, emailForContext: String? = nil) -> AuthError {
+    private func processProviderError(_ error: Error, provider: String) -> AuthError {
+        let authError = AuthError.makeProviderSpecificError(provider: provider, error: error)
+        if authError != .cancelled {
+            Logger.auth.failure("\(provider) sign-in", error)
+        }
+        return authError
+    }
+
+    private func processFirebaseError(
+        _ error: Error,
+        during action: String,
+        attemptedCredential: AuthCredential? = nil,
+        emailForContext: String? = nil
+    ) -> AuthError {
+        Logger.auth.failure(action, error)
+
         let nsError = error as NSError
-        print("FirebaseAuthenticator: Processing Firebase error - Domain: \(nsError.domain), Code: \(nsError.code), Email: \(emailForContext ?? "N/A")")
+        guard nsError.domain == AuthErrorDomain else { return .makeFirebaseAuthError(error) }
 
-        if nsError.domain == AuthErrorDomain {
-            switch nsError.code {
-            case AuthErrorCode.accountExistsWithDifferentCredential.rawValue:
-                let conflictingEmail: String = {
-                    if let userInfoEmail = nsError.userInfo[AuthErrorUserInfoEmailKey] as? String, !userInfoEmail.isEmpty {
-                        return userInfoEmail
-                    }
-                    if let providedEmail = emailForContext, !providedEmail.isEmpty {
-                        return providedEmail
-                    }
-                    print("FirebaseAuthenticator: WARNING - No email available for account linking error")
-                    return "Please try again"
-                }()
+        switch nsError.code {
+        case AuthErrorCode.accountExistsWithDifferentCredential.rawValue:
+            let emails = [nsError.userInfo[AuthErrorUserInfoEmailKey] as? String, emailForContext]
+            let email = emails.compactMap { $0 }.first { !$0.isEmpty } ?? "Please try again"
 
-                let credentialToStoreForLinking = nsError.userInfo[AuthErrorUserInfoUpdatedCredentialKey] as? AuthCredential ?? attemptedCredential
+            // Apple's credential can be used only once, so Firebase returns a fresh one to link with.
+            let updatedCredential = nsError.userInfo[AuthErrorUserInfoUpdatedCredentialKey] as? AuthCredential
+            guard let credential = updatedCredential ?? attemptedCredential else { return .missingLinkingInfo }
+            pendingCredentialForLinking = credential
+            return .accountLinkingRequired(email: email, attemptedProviderId: credential.provider)
 
-                if let cred = credentialToStoreForLinking {
-                    self.pendingCredentialForLinking = cred
-                    print("FirebaseAuthenticator: Stored pending credential for linking. Provider: \(cred.provider)")
-                    return .accountLinkingRequired(email: conflictingEmail, attemptedProviderId: cred.provider)
-                } else {
-                    print("FirebaseAuthenticator: Error - accountExistsWithDifferentCredential but no credential found in error/attempt.")
-                    return .missingLinkingInfo
-                }
+        case AuthErrorCode.emailAlreadyInUse.rawValue:
+            pendingCredentialForLinking = nil
+            return .emailAlreadyInUseDuringCreation(email: emailForContext ?? "The provided email")
 
-            case AuthErrorCode.emailAlreadyInUse.rawValue:
-                let conflictingEmail = emailForContext ?? "The provided email"
-                print("FirebaseAuthenticator: Email \(conflictingEmail) already in use (from createUser).")
-                self.pendingCredentialForLinking = nil
-                return .emailAlreadyInUseDuringCreation(email: conflictingEmail)
+        case AuthErrorCode.credentialAlreadyInUse.rawValue:
+            return .mergeConflictError("This sign-in method is already associated with a different user account.")
 
-            case AuthErrorCode.credentialAlreadyInUse.rawValue:
-                print("FirebaseAuthenticator: Credential already in use by another account. This could be a merge conflict.")
-                let message = "This sign-in method is already associated with a different user account."
-                return .mergeConflictError(message)
+        case AuthErrorCode.invalidCredential.rawValue:
+            return .helpfulInvalidCredential(email: emailForContext ?? "unknown")
 
-            case AuthErrorCode.invalidCredential.rawValue:
-                print("FirebaseAuthenticator: Invalid credential error - providing helpful guidance.")
-                return .helpfulInvalidCredential(email: emailForContext ?? "unknown")
+        case AuthErrorCode.userNotFound.rawValue:
+            return .helpfulUserNotFound(email: emailForContext ?? "unknown")
 
-            case AuthErrorCode.userNotFound.rawValue:
-                print("FirebaseAuthenticator: User not found - providing helpful guidance.")
-                return .helpfulUserNotFound(email: emailForContext ?? "unknown")
+        default:
+            return .makeFirebaseAuthError(error)
+        }
+    }
+}
 
-            default:
-                return AuthError.makeFirebaseAuthError(error)
+// MARK: - Apple's sign-in sheet
+
+extension FirebaseAuthenticator: ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding {
+
+    nonisolated func authorizationController(
+        controller: ASAuthorizationController, didCompleteWithAuthorization authorization: ASAuthorization
+    ) {
+        Task { @MainActor in
+            guard let continuation = appleSignInContinuation else { return }
+            appleSignInContinuation = nil
+            do {
+                continuation.resume(returning: try await finishAppleSignIn(with: authorization))
+            } catch {
+                continuation.resume(throwing: error)
             }
         }
-        return AuthError.makeFirebaseAuthError(error)
+    }
+
+    nonisolated func authorizationController(controller: ASAuthorizationController, didCompleteWithError error: Error) {
+        Task { @MainActor in
+            guard let continuation = appleSignInContinuation else { return }
+            appleSignInContinuation = nil
+            appleSignInNonce = nil
+            continuation.resume(throwing: processProviderError(error, provider: "Apple"))
+        }
+    }
+
+    func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
+        appleSignInWindow ?? findKeyWindowRootViewController()?.viewIfLoaded?.window ?? ASPresentationAnchor()
     }
 }

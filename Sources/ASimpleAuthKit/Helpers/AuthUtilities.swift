@@ -1,5 +1,5 @@
 import Foundation
-import CryptoKit // For SHA256
+import CryptoKit
 
 internal enum AuthUtilities {
 
@@ -16,7 +16,7 @@ internal enum AuthUtilities {
             Array("0123456789ABCDEFGHIJKLMNOPQRSTUVXYZabcdefghijklmnopqrstuvwxyz-._")
 
         let nonce = randomBytes.map { byte in
-            // SafeRandomDecimalGenerator converts `byte` to an Int in the range `0...charset.count - 1`
+            // 64 characters divide 256 evenly, so every one is equally likely.
             charset[Int(byte) % charset.count]
         }
 

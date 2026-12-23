@@ -4,8 +4,7 @@ import PackageDescription
 let package = Package(
     name: "ASimpleAuthKit",
     platforms: [
-        .iOS(.v16),
-        .macOS(.v10_15) 
+        .iOS(.v16)
     ],
     products: [
         .library(
@@ -36,9 +35,6 @@ let package = Package(
             dependencies: [
                 "ASimpleAuthKit",
                 .product(name: "FirebaseAuth", package: "firebase-ios-sdk")
-            ],
-            resources: [
-                .copy("GoogleService-Info-Tests.plist")
             ]
         ),
     ]

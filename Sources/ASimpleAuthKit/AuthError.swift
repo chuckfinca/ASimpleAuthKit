@@ -7,7 +7,7 @@ import LocalAuthentication
 public struct FirebaseErrorData: Error, Equatable, Sendable {
     public let code: Int
     public let domain: String
-    public let message: String // Store the localized description
+    public let message: String
 
     public static func == (lhs: FirebaseErrorData, rhs: FirebaseErrorData) -> Bool {
         return lhs.code == rhs.code && lhs.domain == rhs.domain
@@ -24,42 +24,13 @@ public enum AuthError: Error, Equatable, Sendable {
     case firebaseAuthError(FirebaseErrorData)
     case accountLinkingError(String)
     case mergeConflictError(String)
-    case accountLinkingRequired(email: String, attemptedProviderId: String?)// For 17008 from signIn
+    case accountLinkingRequired(email: String, attemptedProviderId: String?)
     case missingLinkingInfo
     case providerSpecificError(provider: String, underlyingError: FirebaseErrorData?)
     case reauthenticationRequired(providerId: String?)
     case helpfulInvalidCredential(email: String)
     case helpfulUserNotFound(email: String)
-    case emailAlreadyInUseDuringCreation(email: String) // Specific for 17007 from createUser
-
-
-    public static func == (lhs: AuthError, rhs: AuthError) -> Bool {
-        switch (lhs, rhs) {
-        case (.cancelled, .cancelled): return true
-        case (.unknown, .unknown): return true
-        case (.configurationError(let lMsg), .configurationError(let rMsg)): return lMsg == rMsg
-        case (.keychainError(let lStatus), .keychainError(let rStatus)): return lStatus == rStatus
-        case (.biometricsNotAvailable, .biometricsNotAvailable): return true
-        case (.biometricsFailed(let lCode), .biometricsFailed(let rCode)): return lCode == rCode
-        case (.firebaseAuthError(let lData), .firebaseAuthError(let rData)): return lData == rData
-        case (.accountLinkingError(let lMsg), .accountLinkingError(let rMsg)): return lMsg == rMsg
-        case (.mergeConflictError(let lMsg), .mergeConflictError(let rMsg)): return lMsg == rMsg
-        case (.accountLinkingRequired(let lEmail, let lAttemptedId), .accountLinkingRequired(let rEmail, let rAttemptedId)):
-            return lEmail == rEmail && lAttemptedId == rAttemptedId
-        case (.missingLinkingInfo, .missingLinkingInfo): return true
-        case (.providerSpecificError(let lProv, let lErr), .providerSpecificError(let rProv, let rErr)):
-            return lProv == rProv && lErr == rErr
-        case (.reauthenticationRequired(let lId), .reauthenticationRequired(let rId)):
-            return lId == rId
-        case (.helpfulInvalidCredential(let lEmail), .helpfulInvalidCredential(let rEmail)):
-            return lEmail == rEmail
-        case (.helpfulUserNotFound(let lEmail), .helpfulUserNotFound(let rEmail)):
-            return lEmail == rEmail
-        case (.emailAlreadyInUseDuringCreation(let lEmail), .emailAlreadyInUseDuringCreation(let rEmail)):
-            return lEmail == rEmail
-        default: return false
-        }
-    }
+    case emailAlreadyInUseDuringCreation(email: String)
 
     public var localizedDescription: String {
         switch self {
@@ -173,7 +144,6 @@ public enum AuthError: Error, Equatable, Sendable {
             return .providerSpecificError(provider: provider, underlyingError: nil)
         }
 
-        // Check for cancellation errors from any provider
         if (nsError.domain == kGIDSignInErrorDomain && nsError.code == GIDSignInError.canceled.rawValue) ||
             (nsError.domain == ASAuthorizationErrorDomain && nsError.code == ASAuthorizationError.canceled.rawValue) {
             return .cancelled
@@ -181,6 +151,11 @@ public enum AuthError: Error, Equatable, Sendable {
 
         return .providerSpecificError(provider: provider, underlyingError: FirebaseErrorData(code: nsError.code, domain: nsError.domain, message: nsError.localizedDescription))
     }
+}
+
+// Without this, an AuthError caught as a plain Error describes itself as "The operation couldn't be completed".
+extension AuthError: LocalizedError {
+    public var errorDescription: String? { localizedDescription }
 }
 
 // MARK: - Field Validation Support
@@ -199,7 +174,7 @@ public extension AuthError {
             switch data.code {
             case AuthErrorCode.invalidCredential.rawValue,
                  AuthErrorCode.userNotFound.rawValue:
-                return .email // Show on email field for auth failures
+                return .email
             case AuthErrorCode.invalidEmail.rawValue:
                 return .email
             case AuthErrorCode.wrongPassword.rawValue,
@@ -209,7 +184,7 @@ public extension AuthError {
                 return nil
             }
         case .accountLinkingRequired:
-            return .email // Email field is the focus for linking issues
+            return .email
         case .helpfulInvalidCredential, .helpfulUserNotFound:
             return .general
         default:

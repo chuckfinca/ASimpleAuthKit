@@ -12,25 +12,12 @@ final class AuthServiceTests: XCTestCase {
     var mockBiometricAuthenticator: MockBiometricAuthenticator!
     var mockSecureStorage: MockSecureStorage!
     var mockFirebaseAuthClient: MockFirebaseAuthClient!
-    var config: AuthConfig!
     var cancellables: Set<AnyCancellable>!
     var dummyVC: DummyViewController!
 
     override class func setUp() {
         super.setUp()
-        // Configure Firebase for the test suite. This is necessary because some
-        // parts of the code (even within mocks) may interact with the global
-        // FirebaseApp instance, triggering a crash if not configured.
-        if FirebaseApp.app() == nil {
-            // The "GoogleService-Info-Tests.plist" is included in the test target's resources.
-            // Use `Bundle.module` which is the correct way to access resources in a Swift Package.
-            guard let path = Bundle.module.path(forResource: "GoogleService-Info-Tests", ofType: "plist"),
-                let options = FirebaseOptions(contentsOfFile: path) else {
-                fatalError("Could not locate or parse GoogleService-Info-Tests.plist for testing.")
-            }
-            FirebaseApp.configure(options: options)
-            print("FirebaseApp configured for test suite.")
-        }
+        configureFirebaseForTests()
     }
 
     override func setUp() async throws {
@@ -38,14 +25,12 @@ final class AuthServiceTests: XCTestCase {
 
         cancellables = []
         dummyVC = DummyViewController()
-        config = AuthConfig()
         mockSecureStorage = MockSecureStorage()
         mockBiometricAuthenticator = MockBiometricAuthenticator()
         mockFirebaseAuthenticator = MockFirebaseAuthenticator()
         mockFirebaseAuthClient = MockFirebaseAuthClient()
 
         sut = AuthService(
-            config: config,
             secureStorage: mockSecureStorage,
             firebaseAuthenticator: mockFirebaseAuthenticator,
             biometricAuthenticator: mockBiometricAuthenticator,
@@ -60,7 +45,6 @@ final class AuthServiceTests: XCTestCase {
         sut = nil
         cancellables = nil
         dummyVC = nil
-        config = nil
         mockSecureStorage = nil
         mockBiometricAuthenticator = nil
         mockFirebaseAuthenticator = nil
@@ -71,7 +55,7 @@ final class AuthServiceTests: XCTestCase {
     // MARK: - Auth State Listener Tests
 
     func testAuthStateListener_whenUserSignsInExternally_updatesStateToSignedIn() async throws {
-        sut.isTestMode = false // Allow listener to react
+        sut.isTestMode = false
         let firebaseUser = createDummyFirebaseUser(uid: "externalUser")
         let authUser = AuthUser(firebaseUser: firebaseUser)
 
@@ -124,6 +108,12 @@ final class AuthServiceTests: XCTestCase {
 
     func testInvalidate_removesStateDidChangeListener() {
         sut.invalidate()
+        XCTAssertEqual(mockFirebaseAuthClient.removeStateDidChangeListenerCallCount, 1)
+    }
+
+    func testDeinit_removesStateDidChangeListener() async throws {
+        sut = nil
+        try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(mockFirebaseAuthClient.removeStateDidChangeListenerCallCount, 1)
     }
 
@@ -218,8 +208,8 @@ final class AuthServiceTests: XCTestCase {
 
         XCTAssertEqual(mockFirebaseAuthClient.signOutCallCount, 1)
         XCTAssertEqual(sut.state, .signedOut)
-        XCTAssertEqual(mockSecureStorage.clearUserIDCallCount, 1) // This will now pass
-        XCTAssertEqual(mockFirebaseAuthenticator.clearTemporaryCredentialsCallCount, 1) // This will now pass
+        XCTAssertEqual(mockSecureStorage.clearUserIDCallCount, 1)
+        XCTAssertEqual(mockFirebaseAuthenticator.clearTemporaryCredentialsCallCount, 1)
         XCTAssertNil(sut.lastError)
     }
 
@@ -316,49 +306,81 @@ final class AuthServiceTests: XCTestCase {
         XCTAssertEqual(sut.pendingCredentialToLinkAfterReauth?.provider, "apple.com")
     }
 
-    func test_initWithCustomFirebaseApp_initializesClientCorrectly() throws {
-        // ARRANGE
+    func testLinkingFlow_SignInToExistingAccount_linksThePendingCredential() async {
+        let user = signInToExistingAccountWithPendingLink()
+        mockFirebaseAuthenticator.linkCredentialResultProvider = { _, _ in .success(user) }
 
-        // 1. Get the default FirebaseApp instance that was configured in the class setUp.
-        guard let defaultApp = FirebaseApp.app() else {
-            XCTFail("Default Firebase App should be configured.")
-            return
+        await sut.signInWithEmail(email: "existing@example.com", password: "password")
+
+        XCTAssertEqual(sut.state, .signedIn(user))
+        XCTAssertEqual(mockFirebaseAuthenticator.linkCredentialCallCount, 1)
+        XCTAssertNil(sut.pendingCredentialToLinkAfterReauth)
+        XCTAssertNil(sut.lastError)
+    }
+
+    func testLinkingFlow_LinkFails_endsTheFirebaseSessionToo() async {
+        _ = signInToExistingAccountWithPendingLink()
+        let error = AuthError.mergeConflictError("Already linked")
+        mockFirebaseAuthenticator.linkCredentialResultProvider = { _, _ in .failure(error) }
+
+        await sut.signInWithEmail(email: "existing@example.com", password: "password")
+
+        XCTAssertEqual(sut.state, .signedOut)
+        XCTAssertEqual(sut.lastError, error)
+        XCTAssertNil(mockFirebaseAuthClient.currentUser)
+    }
+
+    func testLinkingFlow_SecondSignInWhileOneIsUnderWay_isIgnored() async {
+        let user = signInToExistingAccountWithPendingLink()
+        mockFirebaseAuthenticator.linkCredentialResultProvider = { _, _ in .success(user) }
+        sut.forceStateForTesting(.authenticating("Verifying existing account..."))
+
+        await sut.signInWithEmail(email: "existing@example.com", password: "password")
+
+        XCTAssertEqual(mockFirebaseAuthenticator.signInWithEmailCallCount, 0)
+    }
+
+    private func signInToExistingAccountWithPendingLink() -> AuthUser {
+        let firebaseUser = createDummyFirebaseUser(uid: "existingUser")
+        let user = AuthUser(firebaseUser: firebaseUser)
+        mockFirebaseAuthClient.mockCurrentUser = firebaseUser
+        mockFirebaseAuthenticator.signInWithEmailResultProvider = { _, _ in .success(user) }
+        sut.pendingCredentialToLinkAfterReauth = createPlaceholderAuthCredential(providerID: "apple.com")
+        sut.forceStateForTesting(.requiresAccountLinking(email: "existing@example.com", attemptedProviderId: "apple.com"))
+        return user
+    }
+
+    // MARK: - ID Token
+
+    func testGetIDToken_WhenSignedIn_returnsTheToken() async throws {
+        let firebaseUser = createDummyFirebaseUser()
+        mockFirebaseAuthClient.mockCurrentUser = firebaseUser
+        sut.forceStateForTesting(.signedIn(AuthUser(firebaseUser: firebaseUser)))
+
+        let token = try await sut.getIDToken()
+
+        XCTAssertEqual(token, mockFirebaseAuthClient.mockIDToken)
+    }
+
+    func testGetIDToken_WhenSignedOut_throws() async {
+        do {
+            _ = try await sut.getIDToken()
+            XCTFail("Expected an error")
+        } catch {
+            XCTAssertEqual(mockFirebaseAuthClient.getIDTokenCallCount, 0)
         }
+    }
 
-        // 2. Configure a named, secondary FirebaseApp for this test.
-        guard let path = Bundle.module.path(forResource: "GoogleService-Info-Tests", ofType: "plist"),
-            let options = FirebaseOptions(contentsOfFile: path) else {
-            XCTFail("Could not find test plist.")
-            return
+    // MARK: - Custom Firebase App
+
+    func testLiveClient_usesTheGivenFirebaseApp() throws {
+        let name = "CustomTestApp"
+        if FirebaseApp.app(name: name) == nil {
+            FirebaseApp.configure(name: name, options: testFirebaseOptions())
         }
-        let appName = "CustomTestApp"
-        // Make sure we don't configure it twice if a previous test did.
-        if FirebaseApp.app(name: appName) == nil {
-            FirebaseApp.configure(name: appName, options: options)
-        }
-        guard let customApp = FirebaseApp.app(name: appName) else {
-            XCTFail("Could not configure custom Firebase app.")
-            return
-        }
+        let customApp = try XCTUnwrap(FirebaseApp.app(name: name))
 
-        // ACT
-
-        // 3. Create a client using the default initializer (app = nil)
-        let defaultClient = LiveFirebaseAuthClient()
-
-        // 4. Create a client using the new initializer with our custom app
-        let customClient = LiveFirebaseAuthClient(app: customApp)
-
-        // ASSERT
-
-        // 5. Verify that the clients are associated with the correct FirebaseApp instances.
-        //    We can do this by checking the `app` property on their internal `auth` object.
-        XCTAssertEqual(defaultClient.auth.app?.name, defaultApp.name, "Default client should use the default FirebaseApp.")
-        XCTAssertNotEqual(defaultClient.auth.app?.name, customApp.name)
-
-        XCTAssertEqual(customClient.auth.app?.name, customApp.name, "Custom client should use the custom FirebaseApp.")
-        XCTAssertNotEqual(customClient.auth.app?.name, defaultApp.name)
-
-        print("✅ Initializer test passed: LiveFirebaseAuthClient correctly associates with default and custom Firebase apps.")
+        XCTAssertEqual(LiveFirebaseAuthClient(app: customApp).auth.app?.name, name)
+        XCTAssertEqual(LiveFirebaseAuthClient().auth.app?.name, FirebaseApp.app()?.name)
     }
 }
